@@ -4,6 +4,9 @@ import com.grocery.microservices.order.client.*;
 import com.grocery.microservices.order.config.AuthenticatedCustomer;
 import com.grocery.microservices.order.eventstore.OrderEventStore;
 import com.grocery.microservices.order.model.Order;
+import com.grocery.microservices.order.model.OrderLine;
+import com.grocery.microservices.order.exception.InvalidOrderStateException;
+import org.springframework.transaction.TransactionSystemException;
 import com.grocery.microservices.order.repository.OrderRepository;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
@@ -41,6 +44,8 @@ class CheckoutTransactionTest {
         reset(repository, carts, products);
         transactions.failure = null;
         transactions.commits = 0;
+        transactions.commitThenFail = false;
+        transactions.setRollbackOnCommitFailure(true);
         when(repository.findFirstByUserIdAndIdempotencyKey("customer", "key"))
                 .thenAnswer(invocation -> {
                     assertTrue(TransactionSynchronizationManager.isActualTransactionActive());
@@ -96,6 +101,7 @@ class CheckoutTransactionTest {
     @Test
     void replaysInNewTransactionAfterCommitConstraintFailure() {
         Order winner = new Order();
+        winner.setCartId(1L);
         doAnswer(invocation -> {
             assertTrue(TransactionSynchronizationManager.isActualTransactionActive());
             transactions.failure = new DataIntegrityViolationException("duplicate key at commit");
@@ -119,6 +125,84 @@ class CheckoutTransactionTest {
         verify(products).release("checkout:customer:key:101", "Bearer token");
     }
 
+    @Test
+    void rejectsAnotherCartBeforeRemoteMutationsOnEarlyReplay() {
+        Order winner = new Order();
+        winner.setCartId(2L);
+        doReturn(Optional.of(winner)).when(repository)
+                .findFirstByUserIdAndIdempotencyKey("customer", "key");
+        assertThrows(InvalidOrderStateException.class, this::checkout);
+        verifyNoInteractions(carts, products);
+    }
+
+    @Test
+    void compensatesOnlyLosingResourcesWhenAnotherCartWinsTheRace() {
+        Order winner = new Order();
+        winner.setCartId(2L);
+        winner.setOrderLines(List.of(new OrderLine(101L, "Apple", 2.5, 1)));
+        when(carts.getCart(1L, "Bearer token")).thenReturn(new CartSnapshot(1L, List.of(
+                new CartItemSnapshot(10L, 101L, "Apple", 2.5, 1),
+                new CartItemSnapshot(11L, 102L, "Bread", 3, 1))));
+        doReturn(Optional.empty(), Optional.of(winner)).when(repository)
+                .findFirstByUserIdAndIdempotencyKey("customer", "key");
+        doThrow(new DataIntegrityViolationException("duplicate key")).when(repository).save(any(Order.class));
+
+        assertThrows(InvalidOrderStateException.class, this::checkout);
+
+        verify(carts).markOpen(1L, "Bearer token");
+        verify(products).release("checkout:customer:key:102", "Bearer token");
+        verify(products, never()).release("checkout:customer:key:101", "Bearer token");
+    }
+
+    @Test
+    void recoversCommittedOrderAfterLostCommitAcknowledgment() {
+        Order winner = new Order();
+        winner.setCartId(1L);
+        transactions.setRollbackOnCommitFailure(false);
+        transactions.commitThenFail = true;
+        doAnswer(invocation -> {
+            transactions.failure = new TransactionSystemException("commit acknowledgment lost");
+            return invocation.getArgument(0);
+        }).when(repository).save(any(Order.class));
+        doReturn(Optional.empty(), Optional.of(winner)).when(repository)
+                .findFirstByUserIdAndIdempotencyKey("customer", "key");
+
+        assertSame(winner, checkout());
+
+        verify(carts, never()).markOpen(anyLong(), any());
+        verify(products, never()).release(anyString(), any());
+    }
+
+    @Test
+    void preservesRemoteResourcesWhenCommitOutcomeCannotBeConfirmed() {
+        transactions.setRollbackOnCommitFailure(false);
+        doAnswer(invocation -> {
+            transactions.failure = new TransactionSystemException("unknown commit outcome");
+            return invocation.getArgument(0);
+        }).when(repository).save(any(Order.class));
+
+        assertThrows(TransactionSystemException.class, this::checkout);
+
+        verify(carts, never()).markOpen(anyLong(), any());
+        verify(products, never()).release(anyString(), any());
+    }
+
+    @Test
+    void preservesRemoteResourcesIfReconciliationLookupIsUnavailable() {
+        transactions.setRollbackOnCommitFailure(false);
+        doAnswer(invocation -> {
+            transactions.failure = new TransactionSystemException("unknown commit outcome");
+            return invocation.getArgument(0);
+        }).when(repository).save(any(Order.class));
+        doReturn(Optional.empty()).doThrow(new IllegalStateException("database unavailable"))
+                .when(repository).findFirstByUserIdAndIdempotencyKey("customer", "key");
+
+        assertThrows(TransactionSystemException.class, this::checkout);
+
+        verify(carts, never()).markOpen(anyLong(), any());
+        verify(products, never()).release(anyString(), any());
+    }
+
     private Order checkout() {
         return orders.checkout(1L, "key", null, new AuthenticatedCustomer("customer"), "Bearer token");
     }
@@ -130,8 +214,9 @@ class CheckoutTransactionTest {
         @Bean CartClient carts() { return mock(CartClient.class); }
         @Bean ProductClient products() { return mock(ProductClient.class); }
         @Bean CommitFailingTransactionManager transactionManager() { return new CommitFailingTransactionManager(); }
-        @Bean OrderPersistenceService persistence(OrderRepository repository) {
-            return new OrderPersistenceService(repository);
+        @Bean OrderPersistenceService persistence(OrderRepository repository,
+                                                 CommitFailingTransactionManager transactions) {
+            return new OrderPersistenceService(repository, transactions);
         }
         @Bean OrderService orders(OrderRepository repository, CartClient carts, ProductClient products,
                                   OrderPersistenceService persistence) {
@@ -143,6 +228,7 @@ class CheckoutTransactionTest {
     static class CommitFailingTransactionManager extends DataSourceTransactionManager {
         RuntimeException failure;
         int commits;
+        boolean commitThenFail;
 
         CommitFailingTransactionManager() {
             super(new DriverManagerDataSource("jdbc:h2:mem:checkout-transactions", "sa", ""));
@@ -153,7 +239,10 @@ class CheckoutTransactionTest {
             commits++;
             RuntimeException pending = failure;
             failure = null;
-            if (pending != null) throw pending;
+            if (pending != null) {
+                if (commitThenFail) super.doCommit(status);
+                throw pending;
+            }
             super.doCommit(status);
         }
     }

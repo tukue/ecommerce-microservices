@@ -19,7 +19,6 @@ import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.annotation.Propagation;
@@ -68,6 +67,7 @@ public class OrderService {
         String resolvedKey = resolveIdempotencyKey(idempotencyKey);
         Optional<Order> existingOrder = findOrderFor(customer, resolvedKey);
         if (existingOrder.isPresent()) {
+            requireMatchingCart(existingOrder.get(), cartId);
             log.info("EVENT=CHECKOUT_IDEMPOTENT_REPLAY ORDER_ID={} USER_ID={} KEY={}",
                     existingOrder.get().getId(), customer.customerId(), resolvedKey);
             return existingOrder.get();
@@ -102,6 +102,8 @@ public class OrderService {
             throw ex;
         }
 
+        boolean cartClaimed = false;
+        boolean compensate = true;
         try {
             List<OrderLine> orderLines = cartSnapshot.items().stream()
                     .map(this::toOrderLine)
@@ -118,34 +120,62 @@ public class OrderService {
             // checkout that already claimed the cart fails here and never
             // writes a second order for the same cart.
             cartClient.markCheckedOut(cartId, authorizationHeader);
+            cartClaimed = true;
             try {
+                return persistence.createCheckoutOrder(order, correlationId);
+            } catch (OrderPersistenceService.CheckoutWriteException writeFailure) {
+                compensate = writeFailure.rollbackConfirmed();
+                Optional<Order> replay;
                 try {
-                    return persistence.createOrder(order, correlationId);
-                } catch (DataIntegrityViolationException ex) {
-                    // The write transaction has finished rolling back before this lookup.
-                    Optional<Order> replay = findOrderFor(customer, resolvedKey);
-                    if (replay.isPresent()) {
-                        log.info("EVENT=CHECKOUT_IDEMPOTENT_RACE_USER_ID={} KEY={}",
-                                customer.customerId(), resolvedKey);
-                        return replay.get();
+                    replay = findOrderFor(customer, resolvedKey);
+                } catch (RuntimeException lookupFailure) {
+                    writeFailure.failure().addSuppressed(lookupFailure);
+                    throw writeFailure.failure();
+                }
+                if (replay.isPresent()) {
+                    Order winner = replay.get();
+                    // Shared reservation keys belong to the winning order. Only undo
+                    // the losing cart and products absent from that order.
+                    compensate = false;
+                    if (!java.util.Objects.equals(winner.getCartId(), cartId)) {
+                        reopenCart(cartId, authorizationHeader);
+                        var winningProducts = winner.getOrderLines().stream()
+                                .map(OrderLine::getProductId).collect(java.util.stream.Collectors.toSet());
+                        releaseReservations(reservations.stream()
+                                .filter(handle -> !winningProducts.contains(handle.productId())).toList(),
+                                authorizationHeader);
+                        requireMatchingCart(winner, cartId);
                     }
-                    throw ex;
+                    log.info("EVENT=CHECKOUT_IDEMPOTENT_RACE_USER_ID={} KEY={}",
+                            customer.customerId(), resolvedKey);
+                    return winner;
                 }
-            } catch (RuntimeException ex) {
-                // Order write failed after the cart was claimed; reopen the
-                // cart so the customer can retry checkout instead of being stranded.
-                try {
-                    cartClient.markOpen(cartId, authorizationHeader);
-                } catch (RuntimeException revertFailure) {
-                    log.error("EVENT=CART_REVERT_FAILED CART_ID={} REASON={}", cartId,
-                            revertFailure.getClass().getSimpleName());
+                if (!compensate) {
+                    log.error("EVENT=CHECKOUT_OUTCOME_UNKNOWN CART_ID={} KEY={}", cartId, resolvedKey);
                 }
-                throw ex;
+                throw writeFailure.failure();
             }
         } catch (RuntimeException ex) {
-            // The order write failed; compensate so stock is not leaked.
-            releaseReservations(reservations, authorizationHeader);
+            if (compensate) {
+                if (cartClaimed) reopenCart(cartId, authorizationHeader);
+                releaseReservations(reservations, authorizationHeader);
+            }
             throw ex;
+        }
+    }
+
+    private void requireMatchingCart(Order order, Long cartId) {
+        if (!java.util.Objects.equals(order.getCartId(), cartId)) {
+            throw new InvalidOrderStateException("Idempotency key is already associated with another cart");
+        }
+    }
+
+    private void reopenCart(Long cartId, String authorizationHeader) {
+        try {
+            cartClient.markOpen(cartId, authorizationHeader);
+        } catch (RuntimeException revertFailure) {
+            log.error("EVENT=CART_REVERT_FAILED CART_ID={} REASON={}", cartId,
+                    revertFailure.getClass().getSimpleName());
         }
     }
 
