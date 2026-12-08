@@ -85,6 +85,12 @@ jobs:
         distribution: 'temurin'
         java-version: '25'
 
+    - name: Generate smoke test internal service key
+      run: |
+        smoke_internal_key=$(openssl rand -hex 32)
+        echo "::add-mask::$smoke_internal_key"
+        echo "INTERNAL_SERVICE_KEY=$smoke_internal_key" >> "$GITHUB_ENV"
+
     - name: Start smoke test stack
       working-directory: microservices
       run: |
