@@ -22,8 +22,8 @@ import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.annotation.Propagation;
 
-import java.time.LocalDateTime;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -34,6 +34,7 @@ import java.util.UUID;
 public class OrderService {
     private static final Logger log = LoggerFactory.getLogger(OrderService.class);
     private final OrderRepository repo;
+    private final OrderPersistenceService persistence;
     private final CartClient cartClient;
     private final ProductClient productClient;
     private final OrderEventStore orderEventStore;
@@ -41,8 +42,10 @@ public class OrderService {
     private final Counter reservationsReleased;
 
     public OrderService(OrderRepository repo, CartClient cartClient, ProductClient productClient,
-                        OrderEventStore orderEventStore, MeterRegistry meterRegistry) {
+                        OrderEventStore orderEventStore, MeterRegistry meterRegistry,
+                        OrderPersistenceService persistence) {
         this.repo = repo;
+        this.persistence = persistence;
         this.cartClient = cartClient;
         this.productClient = productClient;
         this.orderEventStore = orderEventStore;
@@ -50,28 +53,16 @@ public class OrderService {
         this.reservationsReleased = Counter.builder("checkout.reservations.released").register(meterRegistry);
     }
 
-    @Transactional
     public Order createOrder(Order order) {
         return createOrder(order, null);
     }
 
-    @Transactional
     public Order createOrder(Order order, String correlationId) {
-        if (order.getIdempotencyKey() == null || order.getIdempotencyKey().isBlank()) {
-            order.setIdempotencyKey(UUID.randomUUID().toString());
-        }
-        order.setStatus(OrderStatus.PENDING);
-        order.setOrderDate(LocalDateTime.now());
-        order.setCorrelationId(correlationId == null || correlationId.isBlank()
-                ? UUID.randomUUID().toString()
-                : correlationId);
-        Order savedOrder = repo.save(order);
-        log.info("EVENT=ORDER_CREATED ORDER_ID={} USER_ID={} TOTAL={} CORRELATION_ID={}",
-            savedOrder.getId(), savedOrder.getUserId(), savedOrder.getTotal(), savedOrder.getCorrelationId());
-        return savedOrder;
+        return persistence.createOrder(order, correlationId);
     }
 
-    @Transactional
+    // Keep remote calls outside a transaction, including when a caller has one.
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public Order checkout(Long cartId, String idempotencyKey, String correlationId,
                           AuthenticatedCustomer customer, String authorizationHeader) {
         String resolvedKey = resolveIdempotencyKey(idempotencyKey);
@@ -128,16 +119,18 @@ public class OrderService {
             // writes a second order for the same cart.
             cartClient.markCheckedOut(cartId, authorizationHeader);
             try {
-                return createOrder(order, correlationId);
-            } catch (DataIntegrityViolationException ex) {
-                // Two requests raced with the same idempotency key past the
-                // replay check and the unique (user_id, idempotency_key) index
-                // rejected our insert. The winning order already owns stock for
-                // this key, so surface it as an idempotent replay instead of a 500.
-                log.info("EVENT=CHECKOUT_IDEMPOTENT_RACE_USER_ID={} KEY={}",
-                        customer.customerId(), resolvedKey);
-                return findOrderFor(customer, resolvedKey)
-                        .orElseThrow(() -> ex);
+                try {
+                    return persistence.createOrder(order, correlationId);
+                } catch (DataIntegrityViolationException ex) {
+                    // The write transaction has finished rolling back before this lookup.
+                    Optional<Order> replay = findOrderFor(customer, resolvedKey);
+                    if (replay.isPresent()) {
+                        log.info("EVENT=CHECKOUT_IDEMPOTENT_RACE_USER_ID={} KEY={}",
+                                customer.customerId(), resolvedKey);
+                        return replay.get();
+                    }
+                    throw ex;
+                }
             } catch (RuntimeException ex) {
                 // Order write failed after the cart was claimed; reopen the
                 // cart so the customer can retry checkout instead of being stranded.
@@ -218,7 +211,7 @@ public class OrderService {
     }
 
     private Optional<Order> findOrderFor(AuthenticatedCustomer customer, String resolvedKey) {
-        return repo.findFirstByUserIdAndIdempotencyKey(customer.customerId(), resolvedKey);
+        return persistence.findOrderFor(customer.customerId(), resolvedKey);
     }
 
     private String resolveIdempotencyKey(String idempotencyKey) {

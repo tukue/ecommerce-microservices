@@ -61,7 +61,7 @@ class OrderServiceTest {
         productClient = Mockito.mock(ProductClient.class);
         orderEventStore = Mockito.mock(OrderEventStore.class);
         orderService = new OrderService(orderRepository, cartClient, productClient, orderEventStore,
-                new SimpleMeterRegistry());
+                new SimpleMeterRegistry(), new OrderPersistenceService(orderRepository));
         customer1 = new AuthenticatedCustomer("customer-1");
         customer2 = new AuthenticatedCustomer("customer-2");
         testOrder = new Order();
