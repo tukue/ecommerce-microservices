@@ -159,3 +159,71 @@ it("ignores a stale session check after a newer sign-in", async () => {
   await act(async () => resolve(sessionResponse()));
   expect(screen.getByText("new@example.com")).toBeInTheDocument();
 });
+
+function TransitionProbe() {
+  const { session, loading, login, logout } = useSession();
+  return (
+    <>
+      <span>{loading ? "loading" : "idle"}</span>
+      <span>{session?.email ?? "signed out"}</span>
+      <button onClick={() => void login("new", "password").catch(() => {})}>
+        Sign in
+      </button>
+      <button onClick={() => void logout().catch(() => {})}>Sign out</button>
+    </>
+  );
+}
+
+describe("authentication transitions", () => {
+  it.each([
+    ["Sign in", true],
+    ["Sign in", false],
+    ["Sign out", true],
+    ["Sign out", false],
+  ] as const)(
+    "clears the old identity while %s is pending (success: %s)",
+    async (action, succeeds) => {
+      let resolve!: (response: Response) => void;
+      const fetch = vi
+        .fn()
+        .mockResolvedValueOnce(sessionResponse())
+        .mockImplementationOnce(
+          () =>
+            new Promise<Response>((done) => {
+              resolve = done;
+            }),
+        );
+      vi.stubGlobal("fetch", fetch);
+      render(
+        <AuthProvider>
+          <TransitionProbe />
+        </AuthProvider>,
+      );
+      await screen.findByText("u@example.com");
+
+      fireEvent.click(screen.getByRole("button", { name: action }));
+      expect(screen.getByText("loading")).toBeInTheDocument();
+      expect(screen.getByText("signed out")).toBeInTheDocument();
+      expect(screen.queryByText("u@example.com")).not.toBeInTheDocument();
+      fireEvent.focus(window);
+      expect(fetch).toHaveBeenCalledTimes(2);
+
+      await act(async () =>
+        resolve(
+          !succeeds
+            ? new Response("{}", { status: 500 })
+            : action === "Sign in"
+              ? sessionResponse("new@example.com")
+              : new Response(null, { status: 204 }),
+        ),
+      );
+      expect(screen.getByText("idle")).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          succeeds && action === "Sign in" ? "new@example.com" : "signed out",
+        ),
+      ).toBeInTheDocument();
+      expect(screen.queryByText("u@example.com")).not.toBeInTheDocument();
+    },
+  );
+});

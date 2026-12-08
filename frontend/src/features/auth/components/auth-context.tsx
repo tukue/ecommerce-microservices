@@ -82,6 +82,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const login = useCallback(async (username: string, password: string) => {
     const version = ++requestVersion.current;
     authActionPending.current = true;
+    setLoading(true);
+    setSession(null);
     try {
       const nextSession = await apiLogin(username, password);
       if (version === requestVersion.current) setSession(nextSession);
@@ -98,6 +100,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const logout = useCallback(async () => {
     const version = ++requestVersion.current;
     authActionPending.current = true;
+    setLoading(true);
+    setSession(null);
     try {
       await apiLogout();
       if (version === requestVersion.current) setSession(null);
