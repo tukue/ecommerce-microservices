@@ -61,11 +61,15 @@ class OrderServiceTest {
         productClient = Mockito.mock(ProductClient.class);
         orderEventStore = Mockito.mock(OrderEventStore.class);
         orderService = new OrderService(orderRepository, cartClient, productClient, orderEventStore,
-                new SimpleMeterRegistry());
+                new SimpleMeterRegistry(), new OrderPersistenceService(orderRepository,
+                        new org.springframework.jdbc.datasource.DataSourceTransactionManager(
+                                new org.springframework.jdbc.datasource.DriverManagerDataSource(
+                                        "jdbc:h2:mem:order-unit-transactions", "sa", ""))));
         customer1 = new AuthenticatedCustomer("customer-1");
         customer2 = new AuthenticatedCustomer("customer-2");
         testOrder = new Order();
         testOrder.setId(1L);
+        testOrder.setCartId(1L);
         testOrder.setUserId("customer-1");
         testOrder.setTotal(100.0);
         testOrder.setStatus(OrderStatus.PENDING);

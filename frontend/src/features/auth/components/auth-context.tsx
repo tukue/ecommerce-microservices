@@ -19,6 +19,7 @@ import {
 type AuthContextValue = {
   readonly session: Session;
   readonly loading: boolean;
+  readonly logoutRetryable: boolean;
   readonly beginLogin: (returnTo?: string) => void;
   readonly login: (username: string, password: string) => Promise<void>;
   readonly logout: () => Promise<void>;
@@ -31,6 +32,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const authActionPending = useRef(false);
   const [session, setSession] = useState<Session>(null);
   const [loading, setLoading] = useState(true);
+  const [logoutRetryable, setLogoutRetryable] = useState(false);
 
   useEffect(() => {
     const expire = () => {
@@ -69,19 +71,32 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           if (active && version === requestVersion.current) setLoading(false);
         });
     };
+    const visibilityChanged = () => {
+      if (document.visibilityState === "hidden") {
+        if (pendingVersion === requestVersion.current) {
+          requestVersion.current++;
+          pendingVersion = undefined;
+        }
+        return;
+      }
+      refreshSession();
+    };
     refreshSession();
     window.addEventListener("focus", refreshSession);
-    document.addEventListener("visibilitychange", refreshSession);
+    document.addEventListener("visibilitychange", visibilityChanged);
     return () => {
       active = false;
       window.removeEventListener("focus", refreshSession);
-      document.removeEventListener("visibilitychange", refreshSession);
+      document.removeEventListener("visibilitychange", visibilityChanged);
     };
   }, []);
 
   const login = useCallback(async (username: string, password: string) => {
     const version = ++requestVersion.current;
     authActionPending.current = true;
+    setLogoutRetryable(false);
+    setLoading(true);
+    setSession(null);
     try {
       const nextSession = await apiLogin(username, password);
       if (version === requestVersion.current) setSession(nextSession);
@@ -98,9 +113,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const logout = useCallback(async () => {
     const version = ++requestVersion.current;
     authActionPending.current = true;
+    setLogoutRetryable(false);
+    setLoading(true);
+    setSession(null);
     try {
       await apiLogout();
       if (version === requestVersion.current) setSession(null);
+    } catch (error) {
+      // A failed request does not prove that the shared cookie was deleted.
+      if (version === requestVersion.current) setLogoutRetryable(true);
+      try {
+        const currentSession = await getSession();
+        if (version === requestVersion.current) setSession(currentSession);
+      } catch {
+        // Keep identity hidden and leave sign-out available for another attempt.
+      }
+      throw error;
     } finally {
       authActionPending.current = false;
       if (version === requestVersion.current) setLoading(false);
@@ -109,7 +137,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   return (
     <AuthContext.Provider
-      value={{ session, loading, beginLogin, login, logout }}
+      value={{ session, loading, logoutRetryable, beginLogin, login, logout }}
     >
       {children}
     </AuthContext.Provider>

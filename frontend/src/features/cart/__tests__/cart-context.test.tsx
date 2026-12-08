@@ -39,11 +39,12 @@ function mockSession(session: unknown, ok = true) {
 }
 
 function Probe() {
-  const { cart, loading, itemCount, updateItem } = useCart();
+  const { cart, loading, error, itemCount, updateItem } = useCart();
   return (
     <div>
       <span data-testid="loading">{loading ? "loading" : "ready"}</span>
       <span data-testid="count">{itemCount}</span>
+      {error && <span role="alert">{error}</span>}
       <span data-testid="apple-qty">
         {cart?.items.find((item) => item.id === 10)?.quantity ?? "none"}
       </span>
@@ -69,9 +70,9 @@ function renderProvider(adapter: CartAdapter) {
   );
 }
 
-describe("CartProvider", () => {
-  afterEach(() => vi.unstubAllGlobals());
+afterEach(() => vi.unstubAllGlobals());
 
+describe("CartProvider", () => {
   it("stays empty while logged out", async () => {
     mockSession(null, false);
     const adapter = createMockAdapter({
@@ -119,3 +120,39 @@ describe("CartProvider", () => {
     expect(screen.getByTestId("count")).toHaveTextContent("5");
   });
 });
+
+it.each([
+  ["u2", "0", "none"],
+  ["u1", "5", "3"],
+])(
+  "only retains cart data for its verified owner %s after a refresh failure",
+  async (owner, count, quantity) => {
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ userId: "u1", email: "a@b.c" })),
+        )
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ userId: owner, email: "other@b.c" })),
+        ),
+    );
+    const adapter = createMockAdapter({
+      getCurrentCart: vi
+        .fn()
+        .mockResolvedValueOnce(mockCart)
+        .mockRejectedValueOnce(new Error("503")),
+    });
+    renderProvider(adapter);
+    await waitFor(() =>
+      expect(screen.getByTestId("count")).toHaveTextContent("5"),
+    );
+    fireEvent.focus(window);
+    expect(screen.getByTestId("count")).toHaveTextContent("0");
+    expect(screen.getByTestId("apple-qty")).toHaveTextContent("none");
+    await screen.findByRole("alert");
+    expect(screen.getByTestId("count")).toHaveTextContent(count);
+    expect(screen.getByTestId("apple-qty")).toHaveTextContent(quantity);
+  },
+);

@@ -4,7 +4,7 @@ import { useSession } from "../features/auth";
 import { useCart } from "../features/cart";
 
 export function StoreLayout() {
-  const { session, logout, loading } = useSession();
+  const { session, logout, loading, logoutRetryable } = useSession();
   const { itemCount } = useCart();
   const navigate = useNavigate();
   const [signingOut, setSigningOut] = useState(false);
@@ -49,9 +49,11 @@ export function StoreLayout() {
         </nav>
         <div className="account-actions">
           {!loading &&
-            (session ? (
+            (session || logoutRetryable ? (
               <>
-                <span className="customer-email">{session.email}</span>
+                {session && (
+                  <span className="customer-email">{session.email}</span>
+                )}
                 <button
                   className="button-quiet"
                   disabled={signingOut}

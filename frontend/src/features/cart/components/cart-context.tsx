@@ -52,7 +52,11 @@ export function CartProvider({
 }: CartProviderProps) {
   const { session, loading: sessionLoading } = useSession();
   const adapter = useMemo(() => adapterProp ?? new CartClient(), [adapterProp]);
-  const [cart, setCart] = useState<Cart | null>(null);
+  const [storedCart, setCart] = useState<Cart | null>(null);
+  const [cartOwner, setCartOwner] = useState<string>();
+  // Mask retained data synchronously; effects run after consumers render.
+  const cart =
+    !sessionLoading && cartOwner === session?.userId ? storedCart : null;
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [pendingItems, setPendingItems] = useState<ReadonlySet<number>>(
@@ -61,7 +65,7 @@ export function CartProvider({
   const mountedRef = useRef(true);
   const mutationLock = useRef(false);
   const sessionRef = useRef(session?.userId);
-  sessionRef.current = session?.userId;
+  sessionRef.current = sessionLoading ? undefined : session?.userId;
   const refreshId = useRef(0);
 
   useEffect(() => {
@@ -91,8 +95,10 @@ export function CartProvider({
       const current = await adapter.getCurrentCart();
       if (mountedRef.current) {
         // getCurrentCart resolves null (404) when the customer has no cart yet.
-        if (requestId === refreshId.current && sessionRef.current === owner)
+        if (requestId === refreshId.current && sessionRef.current === owner) {
+          setCartOwner(owner);
           setCart(current ? toCart(current) : null);
+        }
       }
     } catch {
       if (mountedRef.current) {
@@ -128,8 +134,10 @@ export function CartProvider({
           productId,
           quantity,
         );
-        if (mountedRef.current && sessionRef.current === owner)
+        if (mountedRef.current && sessionRef.current === owner) {
+          setCartOwner(owner);
           setCart(toCart(authoritative));
+        }
         return authoritative;
       } catch (cause) {
         if (mountedRef.current && sessionRef.current === owner)
@@ -241,8 +249,8 @@ export function CartProvider({
       addItem,
       cart,
       clear: () => setCart(null),
-      loading,
-      error,
+      loading: sessionLoading || loading,
+      error: sessionLoading ? null : error,
       itemCount,
       pendingItems,
       refresh,
@@ -253,6 +261,9 @@ export function CartProvider({
     adapter,
     addItem,
     cart,
+    cartOwner,
+    session?.userId,
+    sessionLoading,
     loading,
     error,
     pendingItems,
